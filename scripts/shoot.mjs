@@ -70,14 +70,15 @@ const HELP = `常用命令：
   匹配序号：click ".item >> nth=1"，从 0 开始；数字属性值 [data-select=0842] 自动补引号
   选择器只在主文档里找，不进入 iframe 或 Shadow DOM；找不到时报告 iframe 和开放 shadow root 数量。
 
-选项都可写成 --名字=值 或 --名字 值；开关不带值。重复状态、尺寸和倍数会去重；同次运行中文件名冲突会自动加编号。
+选项都可写成 --名字=值 或 --名字 值；开关不带值。重复状态、尺寸和倍数会去重；同批输出名冲突（含仅大小写不同）时自动加编号，不改状态值。
 数值选项 --hold、--wait、--zoom、--timeout-scale 也可连写，例如 --hold1000。
 元素匹配多个时取第一个可见的；匹配到但隐藏时说明原因，并给可见元素的写法。
-点击、双击、悬停和拖动检查指针落点，输入和选择检查禁用状态。遇阻默认停止并写入 report.json，返回 1。
+指针落点不能误入独立子控件。输入和选择检查禁用状态，包括选项和所属组。遇阻默认停止并写入 report.json，返回 1。
 截图单次最多等 90 秒，其他 CDP 请求默认等 30 秒。
 不带步骤或显式 --replay-safe 时，启动/连接/CDP 超时用双倍时限整次重跑一次。
 带步骤默认不重跑；失败停止后续动作，结果未知须先读回，不能盲目重试。
 重跑后截图仍超时则继续后面的项，返回码 1；其他协议超时或浏览器意外断开时退出。
+手动重跑提示使用独立输出目录，不沿用 --force。
 多项命令每完成一项向标准错误打印进度，标准输出仍是最后的汇总。
 每张图检查控制台错误、横向溢出和加载失败的图片，明细写进 report.json；
 默认做法和可读性提示写进 lint 字段。录屏需要 ffmpeg，没有时只留帧。
@@ -384,8 +385,6 @@ try {
 const timeoutScale = Number(opt["timeout-scale"] || 1);
 const timeoutMs = (ms) => Math.min(2147483647, ms * timeoutScale);
 const quoteArg = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
-const retryCommand = `node ${quoteArg(resolve(process.argv[1]))} ${stitching ? args.map(quoteArg).join(" ") : quoteArg(target)} --timeout-scale 2`;
-let currentRetryCommand = retryCommand;
 const hasSteps = groups.some((group) => group.steps.length > 0);
 const replaySafe = flags.has("replay-safe");
 const noReplay = hasSteps && !replaySafe;
@@ -417,21 +416,42 @@ const workerAttempt = process.env[attemptKey];
 const out = resolve(opt.out);
 const evidence = flags.has("evidence");
 let activeTarget = targets[0];
-const usedFiles = new Set();
+// 手动重跑另存，内部重试仍使用原命令和原目录。
+const retryBase = out === process.cwd() ? join(out, "shots-retry") : out + "-retry";
+let retryOut = retryBase;
+for (let n = 2; existsSync(retryOut); n++) retryOut = retryBase + "-" + n;
+const retrySuffix = ` --timeout-scale 2 --out ${quoteArg(retryOut)}`;
+const retryScript = `node ${quoteArg(resolve(process.argv[1]))}`;
+function retryBatch() {
+  const keep = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--out" || arg === "--timeout-scale") { i++; continue; }
+    if (arg === "--force" || arg === "--diagnose-actions" || /^--(?:out=|timeout-scale[=\d.])/.test(arg)) continue;
+    keep.push(quoteArg(arg));
+  }
+  return `${retryScript} ${keep.join(" ")}${retrySuffix}`;
+}
+let currentRetryCommand = stitching ? retryBatch() : `${retryScript} ${quoteArg(target)}${retrySuffix}`;
+
+// 同批按可移植的键去重，磁盘预检仍使用原始文件名。
+const fileKey = name => name.normalize("NFC").toLowerCase();
+const usedFiles = new Map();
+const reserveFile = file => usedFiles.set(fileKey(file), file);
 const autoSheet = targets.length > 1 && !flags.has("no-sheet") && (!flags.has("record") || flags.has("evidence"));
-if (autoSheet) usedFiles.add("sheet.png");
+if (autoSheet) reserveFile("sheet.png");
 const candidatePrefix = () => batchMode ? targetStem(activeTarget) : "";
 // 在监督进程用实际命名逻辑预留整批输出。内部超时重试可重建本次产物。
 if (workerAttempt === undefined && existsSync(out)) {
-  if (stitching) usedFiles.add("stitch.png");
+  if (stitching) reserveFile("stitch.png");
   else await runTargets(true);
-  usedFiles.add("report.json");
+  reserveFile("report.json");
   if (stitching || targets.length) {
-    usedFiles.add("browser-startup-failure-attempt-0.json");
-    usedFiles.add("browser-startup-failure-attempt-1.json");
+    reserveFile("browser-startup-failure-attempt-0.json");
+    reserveFile("browser-startup-failure-attempt-1.json");
   }
   const inputs = [refImage, ...stitchInputs.map(i => i.path)].filter(Boolean).map(path => statSync(path, { bigint: true }));
-  for (const file of usedFiles) {
+  for (const file of usedFiles.values()) {
     const path = join(out, file), existing = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (!existing) continue;
     if (!existing.isFile()) fail(`输出路径与目录或链接冲突：${path}，请换用新 --out`);
@@ -1750,10 +1770,20 @@ async function locate(selector, context, scroll = true, action = "click", params
           }
           return parts.join(" > ");
         };
+        // 图标和文字可属于同一控件，但容器内的独立按钮不能代替容器。
+        const owner = node => {
+          const control = node?.closest("button,a[href],input,select,textarea,summary,label,[onclick],[contenteditable=true],[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=option],[tabindex]");
+          return control?.localName === "label" && control.control ? control.control : control;
+        };
         const top = document.elementFromPoint(x, y);
+        const expected = owner(el), actual = owner(top);
+        const passiveText = getComputedStyle(el).pointerEvents === "none" && expected && expected !== el &&
+          expected === actual && top?.contains(el);
         if (!top) warnings.push("中心点未命中目标");
-        else if (!el.contains(top)) warnings.push("中心点被 " + identify(top) + " 挡住");
-        if (getComputedStyle(el).pointerEvents === "none") warnings.push("目标处于禁用状态（pointer-events: none）");
+        else if (el.contains(top) && actual && actual !== expected)
+          warnings.push("中心点命中独立子控件 " + identify(actual));
+        else if (!el.contains(top) && !passiveText) warnings.push("中心点被 " + identify(top) + " 挡住");
+        if (getComputedStyle(el).pointerEvents === "none" && !passiveText) warnings.push("目标处于禁用状态（pointer-events: none）");
       }
       if (${scroll || ["type", "fill", "select"].includes(action)}) {
         if (el.hasAttribute("disabled") || el.matches(":disabled") || el.closest("button:disabled"))
@@ -1817,16 +1847,19 @@ async function locate(selector, context, scroll = true, action = "click", params
   const scope = result.iframes || result.shadowRoots ? `；选择器只在主文档里找，页面里有 ${result.iframes} 个 iframe、${result.shadowRoots} 个开放的 shadow root` : "";
   if (result.missing) throw new Error(`${context}：找不到元素 ${source}；线索：${result.hints.join("；")}；例如 ${example}${scope}`);
   if (result.count) throw new Error(`${context}：匹配到 ${result.count} 个元素 ${source}，但都不可见，不能操作（${result.reasons.join("；")}）；先执行让它出现的那一步，或换成当前可见的元素；线索：${result.hints.join("；")}；例如 ${example}`);
-  if (result.warnings?.length && !flags.has("diagnose-actions")) {
-    const error = new Error(`${context}：${result.warnings.join("、")}，已停止后续动作，先读回已有结果`);
+  checkActionWarnings(context, result.warnings);
+  return result;
+}
+function checkActionWarnings(context, warnings) {
+  if (warnings?.length && !flags.has("diagnose-actions")) {
+    const error = new Error(`${context}：${warnings.join("、")}，已停止后续动作，先读回已有结果`);
     error.code = "UNSAFE_ACTION";
     throw error;
   }
-  for (const warning of result.warnings || []) {
+  for (const warning of warnings || []) {
     const message = `${context}：${warning}，动作仍照常执行`;
     problems.push(message); console.log(`提示：${message}`);
   }
-  return result;
 }
 const KEYS = { ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Escape: 27, Tab: 9, " ": 32, Space: 32, Home: 36, End: 35, PageUp: 33, PageDown: 34, Backspace: 8, Delete: 46 };
 const mouse = (type, x, y, extra = {}) => cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", pointerType: "mouse", ...extra });
@@ -1874,13 +1907,18 @@ async function runSteps(steps = [], observer = {}) {
       } else if (["type", "fill", "select"].includes(action)) {
         await locate(selector, context, false, action, params);
         await observer.before?.(step, i);
-        await evaluate(`(() => {
+        const warnings = await evaluate(`(() => {
           const el = (${findSource})(${JSON.stringify(selector)})[0];
           el.focus();
+          const warnings = [];
           ${action === "select" ? `if (!(el instanceof HTMLSelectElement)) throw new Error(${JSON.stringify(`${context}：select 需要原生下拉框；例如 select #country China`)});
           const option = [...el.options].find((o) => o.value === ${JSON.stringify(params.value)}) || [...el.options].find((o) => o.textContent.trim() === ${JSON.stringify(params.value)});
           if (!option) throw new Error(${JSON.stringify(`${context}：找不到下拉选项 ${params.value}；例如 select #country China`)});
-          el.value = option.value; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true }));` : action === "fill" ? `
+          if (el.matches(":disabled") || option.matches(":disabled") || option.closest('[aria-disabled="true" i]')) {
+            warnings.push("下拉选项或所属组已禁用");
+            if (!${flags.has("diagnose-actions")}) return warnings;
+          }
+          el.selectedIndex = option.index; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true }));` : action === "fill" ? `
           if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
             const prototype = el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
             const set = Object.getOwnPropertyDescriptor(prototype, "value").set;
@@ -1892,8 +1930,9 @@ async function runSteps(steps = [], observer = {}) {
           } else throw new Error(${JSON.stringify(`${context}：fill 需要输入框、文本域或可编辑元素；例如 fill #message "hello world"`)});
           el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));` : ""}
-          return true;
+          return warnings;
         })()`);
+        checkActionWarnings(context, warnings);
         if (action === "type") await cdp("Input.insertText", { text: params.text });
         await observer.after?.(step, i);
         await sleep(120);
@@ -2419,8 +2458,8 @@ const report = [...uncoveredReports], lines = uncoveredReports.map((r) => `${r.f
 const targetShots = [];
 function reserveFamily(preferred, files) {
   let name = preferred, n = 2;
-  while (files(name).some((file) => usedFiles.has(file))) name = `${preferred ? preferred + "-" : ""}${n++}`;
-  files(name).forEach((file) => usedFiles.add(file));
+  while (files(name).some((file) => usedFiles.has(fileKey(file)))) name = `${preferred ? preferred + "-" : ""}${n++}`;
+  files(name).forEach(reserveFile);
   if (name !== preferred) notices.push(`文件名冲突，已区分：${files(preferred)[0]} → ${files(name)[0]}`);
   return name;
 }
@@ -2442,9 +2481,9 @@ function retryItem(file, metadata, extra = "") {
   const steps = group?.steps.length ? (group.id ? group.id + ": " : "") + group.steps.map((s) => s.raw).join("; ") : "";
   const variant = file.endsWith("-masked.png") ? " --mask" : file.endsWith("-marked.png") ? ` --mark ${quoteArg(opt.mark)}` : file.endsWith("-compare.png") ? ` --compare ${quoteArg(refImage)}` : "";
   const isSheet = file.endsWith(".png") && metadata.state === undefined && states.length > 1;
-  if (autoSheet && file === "sheet.png") return `node ${quoteArg(resolve(process.argv[1]))} ${args.map(quoteArg).join(" ")} --timeout-scale 2`;
-  const command = stitching ? retryCommand : `node ${quoteArg(resolve(process.argv[1]))} ${quoteArg(activeTarget.target)} --timeout-scale 2`;
-  return command + ` --out ${quoteArg(out)}${metadata.size ? ` --size ${quoteArg(metadata.size)}` : ""}${metadata.zoom ? ` --zoom ${metadata.zoom}` : ""}` +
+  if (stitching || (autoSheet && file === "sheet.png")) return retryBatch();
+  const command = `${retryScript} ${quoteArg(activeTarget.target)}${retrySuffix}`;
+  return command + `${metadata.size ? ` --size ${quoteArg(metadata.size)}` : ""}${metadata.zoom ? ` --zoom ${metadata.zoom}` : ""}` +
     (metadata.state !== null && metadata.state !== undefined ? ` --states ${quoteArg(metadata.state)} --param ${quoteArg(opt.param)}` : "") +
     (isSheet ? ` --states ${quoteArg(states.join(","))} --param ${quoteArg(opt.param)} --sheet` : "") + variant +
     (opt.selector ? ` --selector ${quoteArg(opt.selector)}` : "") + (flags.has("thumb") ? " --thumb" : "") +

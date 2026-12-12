@@ -1674,6 +1674,42 @@ if(location.search){{veil.hidden=true;document.querySelector('#target').onmousee
                 self.assertFalse(list(output.glob('*.png')))
         self.assertEqual(readback()['requests'], 0)
 
+    def test_inner_action_is_not_the_container_or_a_passive_button_label(self):
+        url, readback = self.counted_backend()
+        self.page.write_text(f'''<!doctype html><link rel="icon" href="data:,">
+<article id="row" role="button" style="display:grid;place-items:center;height:90px">
+<button id="inside"><span>Delete</span></button></article>
+<button id="go"><span style="pointer-events:none">Continue</span></button>
+<script>document.onclick=()=>navigator.sendBeacon('{url}/submit')</script>''', encoding='utf-8')
+        r = self.run_failure(self.folder / 'inner', '--steps', 'click #row; click #go', '--replay-safe')
+        self.assertIn('独立子控件 button#inside', r.stderr)
+        self.assertEqual(readback()['requests'], 0)
+        self.shoot(self.folder / 'direct', '--steps', 'click #inside; click text=Continue')
+        self.assertEqual(readback()['requests'], 2)
+
+    def test_select_rejects_disabled_options_before_events_and_later_steps(self):
+        url, readback = self.counted_backend()
+        self.page.write_text(f'''<!doctype html><link rel="icon" href="data:,">
+<select id="slot"><option>Start</option><option disabled value="d">Closed</option>
+<optgroup disabled label="Restricted"><option>Reserved</option></optgroup>
+<option value="d">Available</option></select><button id="next">Next</button>
+<script>
+document.oninput=document.onchange=document.onclick=()=>navigator.sendBeacon('{url}/submit');
+slot.onchange=()=>{{if(slot.selectedOptions[0].text!=='Available')console.error('wrong option')}};
+</script>''', encoding='utf-8')
+        for choice in ('d', 'Reserved'):
+            with self.subTest(choice=choice):
+                output = self.folder / choice
+                result = self.run_failure(output, '--replay-safe', '--steps', f'select #slot {choice}; click #next',
+                                          '--steps', 'later: click #next')
+                self.assertIn('已禁用', result.stderr)
+                self.assertEqual(len(json.loads((output / 'report.json').read_text(encoding='utf-8'))), 1)
+        self.assertEqual(readback()['requests'], 0)
+        output = self.folder / 'allowed'
+        self.shoot(output, '--steps', 'select #slot Available')
+        self.assertEqual(readback()['requests'], 2)
+        self.assertEqual(json.loads((output / 'report.json').read_text(encoding='utf-8'))[0]['issues'], [])
+
     def test_diagnostic_click_doubleclick_and_hover_warn_about_blocker_and_still_execute(self):
         self.page.write_text('''<!doctype html><link rel="icon" href="data:,"><style>
 #target,.veil{position:absolute;left:20px;top:20px;width:120px;height:60px}.veil{z-index:2}
@@ -2383,6 +2419,28 @@ globalThis.WebSocket=class extends Native {
                                  [45000, 90000] if mode == 'launch' else [30000, 60000])
                 self.assertEqual(list(self.profile_root.glob('oil-shoot-*')), [])
 
+    def test_manual_timeout_hint_uses_fresh_directory_without_force(self):
+        import shlex
+        env, _ = self.fault_env('1,2')
+        output = self.folder / "old shots"
+        (self.folder / 'old shots-retry').mkdir()
+        result = subprocess.run([NODE, str(SCRIPT), str(self.page), '--out', str(output), '--states', 'b', '--force'],
+                                cwd=ROOT, env=env, capture_output=True, text=True, timeout=90, encoding='utf-8')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = output / 'report.json'
+        old = report.read_bytes()
+        issue = json.loads(old)[0]['issues'][-1]
+        self.assertIn('单独重跑：', issue)
+        argv = shlex.split(issue.split('单独重跑：', 1)[1])
+        self.assertEqual(argv[:3], ['node', str(SCRIPT), str(self.page)])
+        self.assertNotIn('--force', argv)
+        new = Path(argv[argv.index('--out') + 1])
+        self.assertEqual(new, self.folder / 'old shots-retry-2')
+        retry = subprocess.run(argv, cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=90)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assert_artifacts(new, ('report.json', 'b.png'))
+        self.assertEqual(report.read_bytes(), old)
+
     def test_screenshot_timeout_reopens_and_retries_once(self):
         env, journal = self.fault_env('1')
         output = self.folder / 'screenshot-retry'
@@ -2687,6 +2745,23 @@ await fetch('/submit',{method:'POST'});document.querySelector('#status').textCon
         self.assertLess(time.monotonic() - start, 10)
         self.assertEqual(list(output.glob('frames*')), [])
         self.assertEqual(list(self.profile_root.glob('oil-shoot-*')), [])
+
+    def test_state_filename_case_collisions_keep_original_states_and_outputs(self):
+        output = self.folder / 'states'
+        self.shoot(output, '--states', 'Draft,draft,SHEET', '--sheet', '--mask')
+        rows = json.loads((output / 'report.json').read_text(encoding='utf-8'))
+        self.assertEqual([(row['state'], row['file']) for row in rows],
+                         [('Draft', 'Draft.png'), ('draft', 'draft-2.png'), ('SHEET', 'SHEET.png')])
+        self.assertNotEqual((output / 'Draft.png').read_bytes(), (output / 'draft-2.png').read_bytes())
+        self.assert_artifacts(output, ('draft-2-masked.png', 'sheet-2.png', 'sheet-2-masked.png'))
+        # Preflight must reserve the same filenames as the worker.
+        other = self.folder / 'preflight'
+        other.mkdir()
+        old = other / 'draft-2-masked.png'
+        old.write_bytes(b'previous mask')
+        result = self.run_failure(other, '--states', 'Draft,draft', '--mask')
+        self.assertIn('产物已存在', result.stderr)
+        self.assertEqual(old.read_bytes(), b'previous mask')
 
     def test_deduplicated_states_sizes_zooms_and_filename_collisions(self):
         output = self.folder / 'deduplicated'
