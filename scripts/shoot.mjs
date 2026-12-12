@@ -78,7 +78,8 @@ const HELP = `常用命令：
 不带步骤或显式 --replay-safe 时，启动/连接/CDP 超时用双倍时限整次重跑一次。
 带步骤默认不重跑；失败停止后续动作，结果未知须先读回，不能盲目重试。
 重跑后截图仍超时则继续后面的项，返回码 1；其他协议超时或浏览器意外断开时退出。
-手动重跑提示使用独立输出目录，不沿用 --force。
+手动重跑按失败项保留取证参数，逐条另存，不沿用 --force 或 --diagnose-actions。
+带步骤且未声明 --replay-safe 时不提示重录命令。悬停或双击后目标节点被替换时默认停止。
 多项命令每完成一项向标准错误打印进度，标准输出仍是最后的汇总。
 每张图检查控制台错误、横向溢出和加载失败的图片，明细写进 report.json；
 默认做法和可读性提示写进 lint 字段。录屏需要 ffmpeg，没有时只留帧。
@@ -388,9 +389,15 @@ const quoteArg = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const hasSteps = groups.some((group) => group.steps.length > 0);
 const replaySafe = flags.has("replay-safe");
 const noReplay = hasSteps && !replaySafe;
-const slowHint = () => noReplay
-  ? "动作可能已经生效，结果未知；先读回业务状态与请求记录，不自动重试"
-  : `同时开了很多个任务时会变慢；确认可安全重复后可单独重跑：${currentRetryCommand}`;
+function slowHint(willRetry = false) {
+  if (noReplay) return "动作可能已经生效，结果未知；先读回业务状态与请求记录，不自动重试";
+  if (willRetry && workerAttempt === "0") {
+    const modes = ["mask", "mark", "compare", "thumb", "sheet", "motion", "record", "evidence", "stitch"]
+      .filter(key => flags.has(key) || suppliedOptions.has(key)).map(key => "--" + key);
+    return "同时开了很多个任务时会变慢，即将自动重试一次" + (modes.length ? "（" + modes.join(" ") + "）" : "");
+  }
+  return `确认可安全重复后可单独重跑：${currentRetryCommand()}`;
+}
 const states = deduplicate(opt.states ? opt.states.split(",").map((s) => s.trim()).filter(Boolean) : [null], String, "状态");
 if (!states.length) fail(`--states 没有状态，收到 ${opt.states}；例如 --states idle,done`);
 const stateIds = states.map((s, i) => !s ? "page" : /^[A-Za-z0-9_-]{1,80}$/.test(s) ? s : `state-${i + 1}-${createHash("sha256").update(s).digest("hex").slice(0, 12)}`);
@@ -418,9 +425,16 @@ const evidence = flags.has("evidence");
 let activeTarget = targets[0];
 // 手动重跑另存，内部重试仍使用原命令和原目录。
 const retryBase = out === process.cwd() ? join(out, "shots-retry") : out + "-retry";
-let retryOut = retryBase;
-for (let n = 2; existsSync(retryOut); n++) retryOut = retryBase + "-" + n;
-const retrySuffix = ` --timeout-scale 2 --out ${quoteArg(retryOut)}`;
+// 只在实际给出提示时取号。同批的下一条提示不能复用尚未执行的路径。
+let retryNumber = 0;
+function retrySuffix() {
+  let dir;
+  do {
+    retryNumber++;
+    dir = retryNumber === 1 ? retryBase : retryBase + "-" + retryNumber;
+  } while (existsSync(dir));
+  return ` --timeout-scale ${Math.max(2, timeoutScale)} --out ${quoteArg(dir)}`;
+}
 const retryScript = `node ${quoteArg(resolve(process.argv[1]))}`;
 function retryBatch() {
   const keep = [];
@@ -430,9 +444,9 @@ function retryBatch() {
     if (arg === "--force" || arg === "--diagnose-actions" || /^--(?:out=|timeout-scale[=\d.])/.test(arg)) continue;
     keep.push(quoteArg(arg));
   }
-  return `${retryScript} ${keep.join(" ")}${retrySuffix}`;
+  return `${retryScript} ${keep.join(" ")}${retrySuffix()}`;
 }
-let currentRetryCommand = stitching ? retryBatch() : `${retryScript} ${quoteArg(target)}${retrySuffix}`;
+let currentRetryCommand = retryBatch;
 
 // 同批按可移植的键去重，磁盘预检仍使用原始文件名。
 const fileKey = name => name.normalize("NFC").toLowerCase();
@@ -710,7 +724,7 @@ catch (error) {
     console.error(`shoot：启动诊断 ${JSON.stringify(startupFailure)}`);
   }
   await cleanup();
-  console.error(`shoot：浏览器启动失败，收到 ${error.message === "timeout" ? `${45 * timeoutScale} 秒内没有启动` : error.message}；${slowHint()}`);
+  console.error(`shoot：浏览器启动失败，收到 ${error.message === "timeout" ? `${45 * timeoutScale} 秒内没有启动` : error.message}；${slowHint(error.message === "timeout")}`);
   process.exit(error.message === "timeout" && workerAttempt === "0" ? 75 : 1);
 }
 
@@ -738,7 +752,7 @@ async function connectTransport(url) {
   ws.onclose = () => abortTransport(new Error(`${currentContext}：浏览器连接意外断开，已停止执行；${slowHint()}`));
   ws.onerror = () => abortTransport(new Error(`${currentContext}：浏览器连接出错，已停止执行；${slowHint()}`));
   await new Promise((ok, no) => {
-    const timer = setTimeout(() => { const error = new Error(`连接浏览器：${30 * timeoutScale} 秒内没有响应；${slowHint()}`); error.code = "TRANSPORT_TIMEOUT"; no(error); abortTransport(error); }, timeoutMs(30000));
+    const timer = setTimeout(() => { const error = new Error(`连接浏览器：${30 * timeoutScale} 秒内没有响应；${slowHint(true)}`); error.code = "TRANSPORT_TIMEOUT"; no(error); abortTransport(error); }, timeoutMs(30000));
     ws.onopen = () => { clearTimeout(timer); ok(); };
     const failed = () => { clearTimeout(timer); no(transportFailure || new Error("连接浏览器失败")); };
     ws.addEventListener("close", failed, { once: true }); ws.addEventListener("error", failed, { once: true });
@@ -758,7 +772,7 @@ const send = (method, params = {}, targetSession) => new Promise((ok, no) => {
   // Rasterization competes with other tasks for CPU/GPU time; allow three ordinary request budgets.
   const limit = timeoutMs(method === "Page.captureScreenshot" ? 90000 : 30000);
   const timer = setTimeout(() => {
-    const error = new Error(`${context}：CDP ${method} ${limit / 1000} 秒内没有响应；${slowHint()}`);
+    const error = new Error(`${context}：CDP ${method} ${limit / 1000} 秒内没有响应；${slowHint(true)}`);
     error.code = "TRANSPORT_TIMEOUT";
     if (method === "Page.captureScreenshot" && workerAttempt === "1") {
       pending.delete(id); browserNeedsRestart = true; error.code = "SCREENSHOT_TIMEOUT"; no(error);
@@ -1745,12 +1759,18 @@ async function locate(selector, context, scroll = true, action = "click", params
     let found, usable;
     try { found = find(selector, true); usable = find(selector); } catch (error) { return { invalid: true, detail: error.message, selectorExample: error.selectorExample }; }
     const el = usable[0];
+    const point = ${JSON.stringify(point)};
+    if (${scroll && ["click", "dblclick", "drag"].includes(action)}) {
+      // 保留本次操作最初命中的节点。相同选择器和坐标也可能已指向下一行。
+      const key = Symbol.for("jiezuo.shoot.pointerTarget");
+      if (point && !document[key]?.has(el)) return { warnings: ["目标已替换或消失"] };
+      if (!point && el) document[key] = new WeakSet([el]);
+    }
     if (el) {
       let r = el.getBoundingClientRect();
       if (${scroll} && (r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth)) {
         el.scrollIntoView({ block: "center", inline: "center" }); r = el.getBoundingClientRect();
       }
-      const point = ${JSON.stringify(point)};
       const x = point?.x ?? Math.max(1, Math.min(innerWidth - 1, r.left + r.width / 2));
       const y = point?.y ?? Math.max(1, Math.min(innerHeight - 1, r.top + r.height / 2));
       const warnings = [];
@@ -2245,7 +2265,9 @@ async function record(url, w, h, { steps = [], name = "", entry = flags.has("ent
           const original = `record${name ? "-" + name : ""}-stream-end.jpg`;
           writeFileSync(join(out, original), readFileSync(streamEnd.name));
           consistency.original = original;
-          warnings.push(`录屏末帧与静止截图差异明显，可能没拍全；静止终态以 ${motion}-end.jpg 为准，已补为录像最后一帧，原末帧保留在 ${original}；过渡请单独重录：${currentRetryCommand} --hold 2000`);
+          const advice = noReplay ? "动作可能已生效，请先读回业务状态与请求记录，勿直接重放"
+            : `确认可安全重复后，过渡可单独重录：${currentRetryCommand(true)}`;
+          warnings.push(`录屏末帧与静止截图差异明显，可能没拍全；静止终态以 ${motion}-end.jpg 为准，已补为录像最后一帧，原末帧保留在 ${original}；${advice}`);
         }
       }
     }
@@ -2476,22 +2498,29 @@ function skipped(file, metadata, reason) {
   report.push({ file, ...metadata, skipped: true, issues: [reason] });
   lines.push(`${file}  ⚠ 跳过：${reason}`); progress(file, "skipped");
 }
-function retryItem(file, metadata, extra = "") {
-  const group = groups.find((g) => g.id === (metadata.group || "") && !(evidence && file.endsWith(".png")));
-  const steps = group?.steps.length ? (group.id ? group.id + ": " : "") + group.steps.map((s) => s.raw).join("; ") : "";
-  const variant = file.endsWith("-masked.png") ? " --mask" : file.endsWith("-marked.png") ? ` --mark ${quoteArg(opt.mark)}` : file.endsWith("-compare.png") ? ` --compare ${quoteArg(refImage)}` : "";
-  const isSheet = file.endsWith(".png") && metadata.state === undefined && states.length > 1;
-  if (stitching || (autoSheet && file === "sheet.png")) return retryBatch();
-  const command = `${retryScript} ${quoteArg(activeTarget.target)}${retrySuffix}`;
-  return command + `${metadata.size ? ` --size ${quoteArg(metadata.size)}` : ""}${metadata.zoom ? ` --zoom ${metadata.zoom}` : ""}` +
-    (metadata.state !== null && metadata.state !== undefined ? ` --states ${quoteArg(metadata.state)} --param ${quoteArg(opt.param)}` : "") +
-    (isSheet ? ` --states ${quoteArg(states.join(","))} --param ${quoteArg(opt.param)} --sheet` : "") + variant +
-    (opt.selector ? ` --selector ${quoteArg(opt.selector)}` : "") + (flags.has("thumb") ? " --thumb" : "") +
-    (opt.query ? ` --query ${quoteArg(opt.query)}` : "") + (steps ? ` --steps ${quoteArg(steps)}` : "") +
-    (file.startsWith("motion-probe") ? " --motion" : extra) + (flags.has("full") && file.endsWith(".png") ? " --full" : "");
+// 启动和跨页面合成失败沿用整批参数。单项只带当前页面、视口、状态和动作组。
+function retryItem(metadata, mode, stale) {
+  if (!metadata.size) return retryBatch();
+  const capture = mode === "capture";
+  const group = groups.find(g => g.id === (metadata.group || "") && !(evidence && capture));
+  const steps = group?.steps.length ? (group.id ? group.id + ": " : "") + group.steps.map(s => s.raw).join("; ") : "";
+  const option = key => suppliedOptions.has(key) ? ` --${key} ${quoteArg(opt[key])}` : "";
+  let command = `${retryScript} ${quoteArg(activeTarget.target)}${retrySuffix()} --size ${quoteArg(metadata.size)} --zoom ${metadata.zoom}`;
+  command += option("wait") + option("design") + option("query");
+  if (metadata.state != null) command += ` --states ${quoteArg(metadata.state)} --param ${quoteArg(opt.param)}`;
+  if (steps) command += ` --steps ${quoteArg(steps)}${replaySafe ? " --replay-safe" : ""}`;
+  if (mode === "motion") return command + " --motion";
+  if (!capture) {
+    const hold = stale && !suppliedOptions.has("hold") ? " --hold 2000" : option("hold");
+    return command + " --record" + (mode === "entry" ? " --entry" : "") + hold + option("frames") + option("columns");
+  }
+  if (metadata.state === undefined) command += ` --states ${quoteArg(states.join(","))} --param ${quoteArg(opt.param)} --sheet`;
+  if (flags.has("mask") || (evidence && states.length > 1 && (suppliedOptions.has("zoom") || metadata.zoom === 1))) command += " --mask";
+  for (const key of ["full", "thumb"]) if (flags.has(key)) command += " --" + key;
+  return command + option("selector") + option("mark") + option("compare");
 }
-async function item(file, metadata, work, extra = "") {
-  currentRetryCommand = retryItem(file, metadata, extra);
+async function item(file, metadata, work, mode = "capture") {
+  currentRetryCommand = (stale = false) => retryItem(metadata, mode, stale);
   let failed = false;
   const firstResult = report.length;
   const reopened = browserNeedsRestart;
@@ -2592,7 +2621,7 @@ async function motionBatch() {
       const result = await probeMotion(withState(states[0]), sizes[0].w, sizes[0].h, group.steps);
       lines.push(result.message + (result.issues.length ? "  ⚠ " + result.issues.join("；") : ""));
       report.push({ file, ...meta, motion: result.phases, issues: result.issues });
-    });
+    }, "motion");
   }
 }
 async function recording(reserveOnly, group, entry, zoom, multipleZooms = false) {
@@ -2608,7 +2637,7 @@ async function recording(reserveOnly, group, entry, zoom, multipleZooms = false)
     for (const warning of result.warnings || []) lines.push(`⚠ ${warning}`);
     report.push({ file, ...meta, issues: result.issues, frames: result.frames, sampling: result.sampling, durationMs: result.durationMs, ...(result.sequence ? { sequence: result.sequence } : {}), ...(result.consistency ? { consistency: result.consistency } : {}), ...(result.warnings?.length ? { warnings: result.warnings } : {}), ...(result.failed ? { failed: true } : {}) });
     if (evidence && result.failed) { report.at(-1).issues.push(result.message); process.exitCode = 1; }
-  }, ` --record${entry ? " --entry" : ""}`);
+  }, entry ? "entry" : "record");
 }
 async function runTargets(reserveOnly) {
   for (const [index, candidate] of targets.entries()) {

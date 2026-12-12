@@ -1710,6 +1710,23 @@ slot.onchange=()=>{{if(slot.selectedOptions[0].text!=='Available')console.error(
         self.assertEqual(readback()['requests'], 2)
         self.assertEqual(json.loads((output / 'report.json').read_text(encoding='utf-8'))[0]['issues'], [])
 
+    def test_pointer_recheck_rejects_replaced_row(self):
+        url, readback = self.counted_backend()
+        self.page.write_text(f'''<!doctype html><link rel="icon" href="data:,">
+<style>button{{display:block;width:160px;height:50px}}</style>
+<button class="row">A</button><button class="row">B</button><button id="next">Next</button>
+<script>
+const first=document.querySelector('.row');
+if(location.search) first.onmouseenter=()=>first.remove();
+document.onclick=e=>{{navigator.sendBeacon('{url}/submit');e.target.remove()}};
+</script>''', encoding='utf-8')
+        result = self.run_failure(self.folder / 'dbl', '--steps', 'dblclick .row; click #next', '--replay-safe')
+        self.assertIn('目标已替换', result.stderr)
+        self.assertEqual(readback()['writes'], 1)
+        result = self.run_failure(self.folder / 'swap', '--query', 'hover=1', '--steps', 'click .row; click #next')
+        self.assertIn('目标已替换', result.stderr)
+        self.assertEqual(readback()['writes'], 1)
+
     def test_diagnostic_click_doubleclick_and_hover_warn_about_blocker_and_still_execute(self):
         self.page.write_text('''<!doctype html><link rel="icon" href="data:,"><style>
 #target,.veil{position:absolute;left:20px;top:20px;width:120px;height:60px}.veil{z-index:2}
@@ -2441,6 +2458,51 @@ globalThis.WebSocket=class extends Native {
         self.assert_artifacts(new, ('report.json', 'b.png'))
         self.assertEqual(report.read_bytes(), old)
 
+    def test_retry_tips_keep_capture_options_and_separate_outputs(self):
+        import shlex
+        env, _ = self.fault_env('1,2,3')
+        design = self.folder / "Today's policy.md"
+        design.write_text('```oil-ui-tokens\n{"status":"draft","fontSizes":[3]}\n```', encoding='utf-8')
+        output = self.folder / 'batch'
+        result = subprocess.run([NODE, str(SCRIPT), str(self.page), '--out', str(output), '--states', 'a,b',
+                                 '--wait50', '--design', str(design), '--mask', '--mark', '1=#go', '--force'],
+                                cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr.count('单独重跑：'), 2)
+        original = (output / 'report.json').read_bytes()
+        rows = [row for row in json.loads(original) if row.get('failed')]
+        self.assertEqual([row['state'] for row in rows], ['a', 'b'])
+        for row in rows:
+            cmd = shlex.split(row['issues'][-1].split('单独重跑：', 1)[1])
+            self.assertNotIn('--force', cmd)
+            self.assertEqual(cmd[cmd.index('--wait') + 1], '50')
+            dest = Path(cmd[cmd.index('--out') + 1])
+            self.assertEqual(dest.parent, self.folder)
+            self.assertFalse(dest.exists())
+            retry = subprocess.run(cmd, cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=90)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            state = row['state']
+            self.assert_artifacts(dest, (state+'.png', state+'-marked.png', state+'-masked.png'))
+            fresh, = json.loads((dest / 'report.json').read_bytes())
+            self.assertEqual(fresh['lintCoverage']['design']['declaredStatus'], 'draft')
+            self.assertIn('designSize', [issue['rule'] for issue in fresh['lint']])
+        self.assertEqual((output / 'report.json').read_bytes(), original)
+
+    def test_setup_failure_retry_preserves_original_targets_and_options(self):
+        import shlex
+        env, _ = self.transport_fault_env('setup', always=True)
+        second = self.folder / 'another page.html'
+        second.write_bytes(self.page.read_bytes())
+        inputs = [str(self.page), str(second), '--states', 'done', '--size', '500x315', '--wait=50']
+        result = subprocess.run([NODE, str(SCRIPT), *inputs, '--out=' + str(self.folder / 'setup'), '--force',
+                                 '--diagnose-actions'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr.count('单独重跑：'), 1)
+        cmd = shlex.split(result.stderr.split('单独重跑：')[1].splitlines()[0])
+        self.assertEqual(cmd[2:2 + len(inputs)], inputs)
+        self.assertNotIn('--force', cmd)
+        self.assertNotIn('--diagnose-actions', cmd)
+
     def test_screenshot_timeout_reopens_and_retries_once(self):
         env, journal = self.fault_env('1')
         output = self.folder / 'screenshot-retry'
@@ -2541,6 +2603,39 @@ globalThis.WebSocket=class extends Native {
         self.assertEqual(last.returncode, 0, last.stderr)
         self.assertGreater(last.stdout[1], 220)
         self.assertEqual(list(output.glob('frames*')), [])
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg is needed to inspect recording')
+    def test_stale_recording_never_suggests_replaying_an_unconfirmed_write(self):
+        import shlex
+        url, readback = self.counted_backend()
+        stale = self.folder / 'old.jpg'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=390x844',
+                        '-frames:v', '1', str(stale)], check=True, capture_output=True, timeout=10)
+        env, _ = self.fault_env(stale=stale)
+        for safe in (False, True):
+            output = self.folder / ('safe' if safe else 'write')
+            steps = 'wait 20' if safe else 'click #submit; waitfor text=Saved'
+            cmd = [NODE, str(SCRIPT), url, '--record', '--steps', steps, '--out', str(output),
+                   '--hold', '100', '--frames', '3', '--columns', '2']
+            if safe:
+                cmd.append('--replay-safe')
+            result = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            row, = json.loads((output / 'report.json').read_bytes())
+            self.assertEqual(row['consistency']['status'], 'mismatch')
+            warning = row['warnings'][0]
+            self.assertEqual(readback()['writes'], 1)
+            if safe:
+                tip = shlex.split(warning.split('单独重录：')[1])
+                self.assertIn('--replay-safe', tip)
+                for key, value in [('--hold', '100'), ('--frames', '3'), ('--columns', '2'), ('--steps', steps)]:
+                    self.assertEqual(tip.count(key), 1)
+                    self.assertEqual(tip[tip.index(key)+1], value)
+            else:
+                self.assertIn('读回', warning)
+                for text in (warning, result.stdout, result.stderr):
+                    self.assertNotIn('--steps', text)
+                    self.assertNotIn('单独重录', text)
 
     def test_cdp_request_times_out_in_current_step(self):
         import time
