@@ -156,6 +156,20 @@ process.stdout.write(eval(writer+'; screencastList(frames,finished)'));'''
                 self.assertIn(flag, message)
         self.assertIn('缺少选择器', self.dry('--selector', '   ', ok=False))
 
+    def test_single_item_retry_plan(self):
+        plan = self.dry('other.html', '--only-target', '2', '--motion-only', '--steps', 'click #go')
+        self.assertEqual(plan['target'], 'other.html')
+        self.assertEqual(plan['execution']['stepsPerGroup'], 1)
+        self.assertFalse(plan['execution']['automaticRetry'])
+        for args in [('--states', 'a,b'), ('--size', 'phone,desktop'), ('--steps', 'wait 1', '--steps', 'wait 2'),
+                     ('--zoom', '2'), ('--selector', '#go'), ('--record',), ('--evidence',), ('--motion',)]:
+            with self.subTest(args=args):
+                self.assertIn('--motion-only', self.dry('--motion-only', *args, ok=False))
+        for key in ('0', '2', '1.5'):
+            self.assertIn('--only-target', self.dry('--only-target', key, ok=False))
+        error = self.dry('http://localhost/', '--only-target', '1', ok=False)
+        self.assertIn('--only-target', error)
+
     def test_multiple_targets_dry_run(self):
         for args in [('a.html', 'b.html', 'c.html'), ('a.html,b.html,c.html',)]:
             result = subprocess.run([NODE, str(SCRIPT), *args, '--dry-run'], cwd=ROOT,
@@ -1727,6 +1741,25 @@ document.onclick=e=>{{navigator.sendBeacon('{url}/submit');e.target.remove()}};
         self.assertIn('目标已替换', result.stderr)
         self.assertEqual(readback()['writes'], 1)
 
+    def test_pointer_recheck_preserves_associated_control(self):
+        url, readback = self.counted_backend()
+        self.page.write_text(f"""<!doctype html><link rel="icon" href="data:,">
+<label id="pick" for="a">Pick</label><input type="checkbox" id="a"><input type="checkbox" id="b">
+<button id="next">Next</button><script>
+const label=document.querySelector('#pick');
+const write=()=>navigator.sendBeacon('{url}/submit');
+if(location.search==='?hover=1')label.onmouseenter=()=>label.htmlFor='b';
+document.onchange=()=>{{write();if(!location.search)label.htmlFor='b'}};
+document.querySelector('#next').onclick=write;
+</script>""", encoding='utf-8')
+        for mode, action, count in [('hover', 'click', 0), ('change', 'dblclick', 1)]:
+            query = ['--query', 'hover=1'] if mode == 'hover' else []
+            result = self.run_failure(self.folder / mode, '--steps', action+' #pick; click #next', *query)
+            self.assertIn('目标所属控件已替换', result.stderr)
+            self.assertEqual(readback()['writes'], count)
+        self.shoot(self.folder / 'stable', '--query', 'stable=1', '--steps', 'dblclick #pick; click #next')
+        self.assertEqual(readback()['writes'], 4)
+
     def test_diagnostic_click_doubleclick_and_hover_warn_about_blocker_and_still_execute(self):
         self.page.write_text('''<!doctype html><link rel="icon" href="data:,"><style>
 #target,.veil{position:absolute;left:20px;top:20px;width:120px;height:60px}.veil{z-index:2}
@@ -2487,6 +2520,58 @@ globalThis.WebSocket=class extends Native {
             self.assertEqual(fresh['lintCoverage']['design']['declaredStatus'], 'draft')
             self.assertIn('designSize', [issue['rule'] for issue in fresh['lint']])
         self.assertEqual((output / 'report.json').read_bytes(), original)
+
+    def test_motion_retry_only_probes_once(self):
+        import shlex
+        url, readback = self.counted_backend()
+        env, _ = self.transport_fault_env('cdp', always=True)
+        output = self.folder / 'probe'
+        result = subprocess.run([NODE, str(SCRIPT), url, '--out', str(output), '--motion', '--replay-safe',
+                                 '--steps', 'save: click #hang; click #submit; waitfor text=Saved'],
+                                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(readback()['writes'], 0)
+        tip = shlex.split(result.stderr.split('单独重跑：')[-1].splitlines()[0])
+        self.assertIn('--motion-only', tip)
+        self.assertNotIn('--replay-safe', tip)
+        retry = subprocess.run(tip, cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(readback()['writes'], 1)
+        dest = Path(tip[tip.index('--out') + 1])
+        row, = json.loads((dest / 'report.json').read_bytes())
+        self.assertEqual(row['file'], 'motion-probe-save')
+        self.assertIn('motion', row)
+        self.assertFalse(list(dest.glob('*.png')))
+
+    def test_single_page_retry_uses_original_local_root(self):
+        import shlex
+        url, readback = self.counted_backend()
+        first = self.folder / 'A' / 'index.html'
+        second = self.folder / "B's" / 'index.html'
+        for page in (first, second):
+            page.parent.mkdir()
+        first.write_text(f"<script>navigator.sendBeacon('{url}/submit')</script>", encoding='utf-8')
+        (self.folder / 'shared.css').write_text('body{margin:37px}', encoding='utf-8')
+        second.write_text("""<!doctype html><link rel="stylesheet" href="../shared.css">
+<body>Page B<script>if(getComputedStyle(document.body).marginTop!=='37px')console.error('shared missing')</script>""",
+                          encoding='utf-8')
+        env, _ = self.fault_env('2,4')
+        output = self.folder / 'batch'
+        result = subprocess.run([NODE, str(SCRIPT), str(first), str(second), '--out', str(output), '--no-sheet'],
+                                cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        first_hits = readback()['writes']
+        self.assertEqual(first_hits, 2)
+        failed = json.loads((output / 'report.json').read_bytes())[-1]
+        self.assertEqual(failed['target'], str(second))
+        tip = shlex.split(failed['issues'][-1].split('单独重跑：')[1])
+        retry = subprocess.run(tip, cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        dest = Path(tip[tip.index('--out') + 1])
+        row, = json.loads((dest / 'report.json').read_bytes())
+        self.assertEqual(row['issues'], [])
+        self.assertEqual(readback()['writes'], first_hits, 'retry opened the other page')
+        self.assert_artifacts(dest, ('report.json', 'page.png'))
 
     def test_setup_failure_retry_preserves_original_targets_and_options(self):
         import shlex

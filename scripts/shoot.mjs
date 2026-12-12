@@ -18,6 +18,7 @@ const HELP = `常用命令：
 用法：node shoot.mjs <页面地址、文件、manifest.json 或目录> [...] [选项]
 多个本地 HTML 也可用逗号分隔；多目标共用服务器和浏览器，默认生成带名称的 sheet.png。
 
+  --only-target <序号>   本地多页重跑时保留原文件列表计算资源根目录，只打开第 N 页（从 1 开始）
   --out <目录>          输出目录，默认 ./shots；已有同名产物时在打开页面前退出
   --force               允许替换同名普通产物，不得覆盖比对或拼图输入
   --diagnose-actions    仅限隔离诊断，遇遮挡或禁用仍派发动作并记录警告
@@ -39,6 +40,7 @@ const HELP = `常用命令：
   --record              每组录屏并留最后一个变化动作的三帧；无名组沿用 record.mp4、motion-start/mid/end.jpg
   --entry               配合 --record，先开录再打开页面，录首次出场
   --hold <毫秒>         动作结束后再录多久，默认 1200
+  --motion-only         只探测一个页面、状态、尺寸及动作组，不附加截图或录屏
   --motion              探测首次进入、动作反馈、首屏滚动和从头滚到底的动效；单屏跳过滚动
   --evidence            一次取齐状态截图、并排图和遮字并排图、首状态 2 倍图、动效探测、
                         首次出场录屏和每组动作录屏；显式 --zoom 按倍数截每个状态；普通单项失败仍继续
@@ -220,7 +222,7 @@ if (!args.length || args.includes("--help") || args.includes("-h")) { console.lo
 const opt = { out: "shots", size: "390x844", param: "state", zoom: "1", hold: "1200", wait: "400" };
 const options = [...HELP.matchAll(/^  (--\S+)/gm)].map((m) => m[1]);
 options.push("--label", "--columns", "--frames");
-const booleanOptions = new Set(["full", "thumb", "mask", "sheet", "record", "motion", "entry", "evidence", "dry-run", "force", "no-sheet", "replay-safe", "diagnose-actions"]);
+const booleanOptions = new Set(["full", "thumb", "mask", "sheet", "record", "motion", "motion-only", "entry", "evidence", "dry-run", "force", "no-sheet", "replay-safe", "diagnose-actions"]);
 const flags = new Set(), stepsInputs = [], positional = [], suppliedOptions = new Set(), stitchInputs = [];
 let lastFlag = null;
 for (let i = 0; i < args.length; i++) {
@@ -311,7 +313,16 @@ function expandTarget(value) {
   }
   return [{ target: value }];
 }
-const targets = positional.flatMap(expandTarget);
+const inputs = positional.flatMap(expandTarget);
+const localTargets = inputs.filter(t => !/^https?:\/\//i.test(t.target));
+const only = opt["only-target"];
+if (only !== undefined) {
+  if (manifestInput || localTargets.length !== inputs.length || !/^[1-9]\d*$/.test(only) || Number(only) > inputs.length)
+    fail("--only-target 仅接受本地页面列表中的有效序号（从 1 开始），请使用展开后的本地文件路径");
+  batchMode = false;
+}
+// 保留原批次的本地文件范围，只有选中的页面参与取证、动作计数和合成。
+const targets = only === undefined ? inputs : [inputs[Number(only) - 1]];
 const target = targets[0]?.target;
 const candidateCoverage = manifestInput ? { total: targets.length + uncoveredCandidates.length, scheduled: targets.length, uncovered: uncoveredCandidates, complete: uncoveredCandidates.length === 0 } : null;
 const uncoveredReports = uncoveredCandidates.map((candidate, index) => ({
@@ -383,6 +394,14 @@ try {
     return { label: m ? m[1] : String(i + 1), selector: parseSelector(m ? m[2] : s) };
   });
 } catch (error) { fail(error.message); }
+const motionOnly = flags.has("motion-only");
+if (motionOnly) {
+  const conflicts = ["motion", "record", "entry", "evidence", "full", "mask", "sheet", "thumb", "selector", "mark", "compare", "hold"]
+    .filter(key => flags.has(key) || suppliedOptions.has(key));
+  if (conflicts.length) fail("--motion-only 不与 " + conflicts.map(key => "--" + key).join("、") + " 同用");
+  if (targets.length !== 1 || sizes.length !== 1 || zooms.length !== 1 || zooms[0] !== 1 || groups.length > 1)
+    fail("--motion-only 只接受单个页面、单尺寸、1 倍和至多一组动作");
+}
 const timeoutScale = Number(opt["timeout-scale"] || 1);
 const timeoutMs = (ms) => Math.min(2147483647, ms * timeoutScale);
 const quoteArg = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
@@ -392,7 +411,7 @@ const noReplay = hasSteps && !replaySafe;
 function slowHint(willRetry = false) {
   if (noReplay) return "动作可能已经生效，结果未知；先读回业务状态与请求记录，不自动重试";
   if (willRetry && workerAttempt === "0") {
-    const modes = ["mask", "mark", "compare", "thumb", "sheet", "motion", "record", "evidence", "stitch"]
+    const modes = ["mask", "mark", "compare", "thumb", "sheet", "motion", "motion-only", "record", "evidence", "stitch"]
       .filter(key => flags.has(key) || suppliedOptions.has(key)).map(key => "--" + key);
     return "同时开了很多个任务时会变慢，即将自动重试一次" + (modes.length ? "（" + modes.join(" ") + "）" : "");
   }
@@ -400,13 +419,14 @@ function slowHint(willRetry = false) {
 }
 const states = deduplicate(opt.states ? opt.states.split(",").map((s) => s.trim()).filter(Boolean) : [null], String, "状态");
 if (!states.length) fail(`--states 没有状态，收到 ${opt.states}；例如 --states idle,done`);
+if (motionOnly && states.length !== 1) fail("--motion-only 只接受单个状态");
 const stateIds = states.map((s, i) => !s ? "page" : /^[A-Za-z0-9_-]{1,80}$/.test(s) ? s : `state-${i + 1}-${createHash("sha256").update(s).digest("hex").slice(0, 12)}`);
 const refImage = opt.compare ? resolve(opt.compare) : null;
 if (refImage && !existsSync(refImage)) fail(`找不到参考图：${opt.compare}`);
 if (refImage && !/\.(png|jpe?g|webp)$/i.test(refImage)) fail("--compare 只接受 png、jpg 或 webp");
 if (refImage && (flags.has("record") || flags.has("evidence"))) fail("--compare 用在截图上，不和 --record 或 --evidence 一起用；例如 --compare ref.png");
 // Count implicit executions of each group; group ordering is explicit user input.
-const stepPasses = flags.has("evidence") ? 2 : Number(flags.has("motion")) +
+const stepPasses = motionOnly ? 1 : flags.has("evidence") ? 2 : Number(flags.has("motion")) +
   (flags.has("record") ? zooms.length : sizes.length * zooms.length * states.length);
 const execution = {
   stepsPerGroup: hasSteps ? targets.length * stepPasses : 0,
@@ -529,7 +549,7 @@ const MIME = {
 const privatePath = (path) => path.split(/[\\/]/).some((part) => part.startsWith(".")
   || /^(?:credentials?|secrets?|id_(?:rsa|dsa|ecdsa|ed25519))(?:[._-]|$)/i.test(part));
 let server = null;
-const localFiles = targets.filter((t) => !/^https?:\/\//i.test(t.target)).map(({ target }) => {
+const localFiles = localTargets.map(({ target }) => {
   const path = localPath(target);
   if (!existsSync(path)) fail(`找不到文件：${target}`);
   const file = statSync(path).isDirectory() ? join(path, "index.html") : path;
@@ -1760,12 +1780,8 @@ async function locate(selector, context, scroll = true, action = "click", params
     try { found = find(selector, true); usable = find(selector); } catch (error) { return { invalid: true, detail: error.message, selectorExample: error.selectorExample }; }
     const el = usable[0];
     const point = ${JSON.stringify(point)};
-    if (${scroll && ["click", "dblclick", "drag"].includes(action)}) {
-      // 保留本次操作最初命中的节点。相同选择器和坐标也可能已指向下一行。
-      const key = Symbol.for("jiezuo.shoot.pointerTarget");
-      if (point && !document[key]?.has(el)) return { warnings: ["目标已替换或消失"] };
-      if (!point && el) document[key] = new WeakSet([el]);
-    }
+    const key = Symbol.for("jiezuo.shoot.pointerTarget");
+    if (point && !document[key]?.has(el)) return { warnings: ["目标已替换或消失"] };
     if (el) {
       let r = el.getBoundingClientRect();
       if (${scroll} && (r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth)) {
@@ -1797,6 +1813,9 @@ async function locate(selector, context, scroll = true, action = "click", params
         };
         const top = document.elementFromPoint(x, y);
         const expected = owner(el), actual = owner(top);
+        // label 的关联目标或文字所属的按钮可能改变，而命中的节点本身仍在。
+        if (point && document[key].get(el) !== expected) return { warnings: ["目标所属控件已替换或消失"] };
+        if (!point && ${action !== "hover"}) document[key] = new WeakMap([[el, expected]]);
         const passiveText = getComputedStyle(el).pointerEvents === "none" && expected && expected !== el &&
           expected === actual && top?.contains(el);
         if (!top) warnings.push("中心点未命中目标");
@@ -2505,11 +2524,18 @@ function retryItem(metadata, mode, stale) {
   const group = groups.find(g => g.id === (metadata.group || "") && !(evidence && capture));
   const steps = group?.steps.length ? (group.id ? group.id + ": " : "") + group.steps.map(s => s.raw).join("; ") : "";
   const option = key => suppliedOptions.has(key) ? ` --${key} ${quoteArg(opt[key])}` : "";
-  let command = `${retryScript} ${quoteArg(activeTarget.target)}${retrySuffix()} --size ${quoteArg(metadata.size)} --zoom ${metadata.zoom}`;
+  // 不开放任意服务根目录。让原批次的本地输入参与同一套真实路径和边界检查。
+  const localIndex = localTargets.indexOf(activeTarget);
+  const input = localIndex >= 0 && localTargets.length > 1
+    ? localTargets.map(t => quoteArg(t.target)).join(" ") + " --only-target " + (localIndex + 1)
+    : quoteArg(activeTarget.target);
+  let command = `${retryScript} ${input}${retrySuffix()} --size ${quoteArg(metadata.size)} --zoom ${metadata.zoom}`;
   command += option("wait") + option("design") + option("query");
   if (metadata.state != null) command += ` --states ${quoteArg(metadata.state)} --param ${quoteArg(opt.param)}`;
-  if (steps) command += ` --steps ${quoteArg(steps)}${replaySafe ? " --replay-safe" : ""}`;
-  if (mode === "motion") return command + " --motion";
+  if (steps) command += ` --steps ${quoteArg(steps)}`;
+  // 这条提示只补探测。带动作时不继承整批重放授权，超时也先读回。
+  if (mode === "motion") return command + " --motion-only";
+  if (steps && replaySafe) command += " --replay-safe";
   if (!capture) {
     const hold = stale && !suppliedOptions.has("hold") ? " --hold 2000" : option("hold");
     return command + " --record" + (mode === "entry" ? " --entry" : "") + hold + option("frames") + option("columns");
@@ -2643,7 +2669,9 @@ async function runTargets(reserveOnly) {
   for (const [index, candidate] of targets.entries()) {
     activeTarget = candidate;
     if (!reserveOnly) base = bases[index];
-    if (evidence) {
+    if (motionOnly) {
+      if (!reserveOnly) await motionBatch();
+    } else if (evidence) {
       const plain = [{ id: "", steps: [] }];
       if (suppliedOptions.has("zoom")) {
         await captureBatch(reserveOnly, states.map((_, i) => i), zooms, plain, states.length > 1 || flags.has("mask"), states.length > 1);
@@ -2667,7 +2695,7 @@ async function runTargets(reserveOnly) {
 }
 const shotCount = (n, z, g, mask, sheet) => sizes.length * z * g * (n * (1 + Number(mask) + Number(marks.length > 0) + Number(!!refImage)) + (sheet && !flags.has("no-sheet") && n > 1 ? 1 + Number(mask) : 0));
 const batchMask = states.length > 1 || flags.has("mask");
-progressTotal = evidence
+progressTotal = motionOnly ? 1 : evidence
   ? (suppliedOptions.has("zoom") ? shotCount(states.length, zooms.length, 1, batchMask, states.length > 1) : shotCount(states.length, 1, 1, batchMask, states.length > 1) + shotCount(1, 1, 1, flags.has("mask"), false)) + Math.max(1, groups.length) + 1 + groups.length
   : (flags.has("motion") ? Math.max(1, groups.length) : 0) + (flags.has("record") ? zooms.length * Math.max(1, groups.length) : shotCount(states.length, zooms.length, Math.max(1, groups.length), flags.has("mask"), flags.has("sheet")));
 progressTotal = progressTotal * Math.max(1, targets.length) + Number(autoSheet) + uncoveredReports.length;
@@ -2697,7 +2725,7 @@ console.log(`输出目录：${out}`);
 for (const notice of notices) console.log(`- ${notice}`);
 for (const l of lines) console.log(`- ${l}`);
 const total = report.reduce((n, r) => n + r.issues.length, 0);
-if (report.length) console.log(total ? `发现 ${total} 个问题，详见 report.json` : `检查通过：没有控制台错误、横向溢出或加载失败的图片${flags.has("motion") ? "，三段动效都检测到了" : ""}`);
+if (report.length) console.log(total ? `发现 ${total} 个问题，详见 report.json` : `检查通过：没有控制台错误、横向溢出或加载失败的图片${flags.has("motion") || motionOnly ? "，三段动效都检测到了" : ""}`);
 const hinted = [...new Set(report.flatMap((r) => (r.lint || []).map((i) => i.label)))];
 if (hinted.length) console.log(`默认做法提示 ${hinted.length} 类：${hinted.join("、")}。结合实际画面核对可读性与项目约束，修复真实缺陷；不为清零提示删除有效内容，必要时记录误报与保留理由。详见 report.json 的 lint`);
 const reviewerManual = resolve(dirname(process.argv[1]), "../references/reviewer-manual.md");
