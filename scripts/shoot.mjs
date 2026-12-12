@@ -4,7 +4,7 @@
 // 用法见 references/tools.md；`node shoot.mjs --help` 打印同样的说明。
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
@@ -18,7 +18,9 @@ const HELP = `常用命令：
 用法：node shoot.mjs <页面地址、文件、manifest.json 或目录> [...] [选项]
 多个本地 HTML 也可用逗号分隔；多目标共用服务器和浏览器，默认生成带名称的 sheet.png。
 
-  --out <目录>          输出目录，默认 ./shots
+  --out <目录>          输出目录，默认 ./shots；已有同名产物时在打开页面前退出
+  --force               允许替换同名普通产物，不得覆盖比对或拼图输入
+  --diagnose-actions    仅限隔离诊断，遇遮挡或禁用仍派发动作并记录警告
   --size <尺寸,...>     默认 390x844；desktop=1440x900，phone/mobile=390x844，可混用数字尺寸
   --states <a,b,...>    依次用 ?state=<名字> 打开并各截一张
   --param <名字>        状态参数名，默认 state
@@ -39,7 +41,7 @@ const HELP = `常用命令：
   --hold <毫秒>         动作结束后再录多久，默认 1200
   --motion              探测首次进入、动作反馈、首屏滚动和从头滚到底的动效；单屏跳过滚动
   --evidence            一次取齐状态截图、并排图和遮字并排图、首状态 2 倍图、动效探测、
-                        首次出场录屏和每组动作录屏；显式 --zoom 按倍数截每个状态；一项失败仍继续
+                        首次出场录屏和每组动作录屏；显式 --zoom 按倍数截每个状态；普通单项失败仍继续
   --compare <参考图>    截图与 png/jpg/webp 参考图出四格对比和九宫格差异报告
   --wait <毫秒>         页面加载后等待时间，默认 400；截图另等有限动画，最多 2 秒
   --timeout-scale <倍数> 整体放宽协议、启动和编码超时，例如 --timeout-scale 2；默认 1
@@ -68,10 +70,10 @@ const HELP = `常用命令：
   匹配序号：click ".item >> nth=1"，从 0 开始；数字属性值 [data-select=0842] 自动补引号
   选择器只在主文档里找，不进入 iframe 或 Shadow DOM；找不到时报告 iframe 和开放 shadow root 数量。
 
-选项都可写成 --名字=值 或 --名字 值；开关不带值。重复状态、尺寸和倍数会去重；文件名冲突会自动加编号。
+选项都可写成 --名字=值 或 --名字 值；开关不带值。重复状态、尺寸和倍数会去重；同次运行中文件名冲突会自动加编号。
 数值选项 --hold、--wait、--zoom、--timeout-scale 也可连写，例如 --hold1000。
 元素匹配多个时取第一个可见的；匹配到但隐藏时说明原因，并给可见元素的写法。
-点击、双击和悬停前检查中心点遮挡和禁用状态；提示写进输出和 report.json 的问题汇总，动作照常执行，返回码不变。
+点击、双击、悬停和拖动检查指针落点，输入和选择检查禁用状态。遇阻默认停止并写入 report.json，返回 1。
 截图单次最多等 90 秒，其他 CDP 请求默认等 30 秒。
 不带步骤或显式 --replay-safe 时，启动/连接/CDP 超时用双倍时限整次重跑一次。
 带步骤默认不重跑；失败停止后续动作，结果未知须先读回，不能盲目重试。
@@ -216,7 +218,7 @@ if (!args.length || args.includes("--help") || args.includes("-h")) { console.lo
 const opt = { out: "shots", size: "390x844", param: "state", zoom: "1", hold: "1200", wait: "400" };
 const options = [...HELP.matchAll(/^  (--\S+)/gm)].map((m) => m[1]);
 options.push("--label", "--columns", "--frames");
-const booleanOptions = new Set(["full", "thumb", "mask", "sheet", "record", "motion", "entry", "evidence", "dry-run", "force", "no-sheet", "replay-safe"]);
+const booleanOptions = new Set(["full", "thumb", "mask", "sheet", "record", "motion", "entry", "evidence", "dry-run", "force", "no-sheet", "replay-safe", "diagnose-actions"]);
 const flags = new Set(), stepsInputs = [], positional = [], suppliedOptions = new Set(), stitchInputs = [];
 let lastFlag = null;
 for (let i = 0; i < args.length; i++) {
@@ -225,7 +227,7 @@ for (let i = 0; i < args.length; i++) {
   const a = gluedNumber ? `${gluedNumber[1]}=${gluedNumber[2]}` : args[i];
   if (a.startsWith("--")) {
     const equal = a.indexOf("="), option = equal < 0 ? a : a.slice(0, equal), key = option.slice(2);
-    if (!options.includes(option) && key !== "force") {
+    if (!options.includes(option)) {
       const glued = options.find((o) => a.startsWith(o) && /^\d/.test(a.slice(o.length)));
       const suggestion = glued ? `${glued} ${a.slice(glued.length)}` : closest(option, options);
       const examples = { out: "shots", size: "desktop", states: "idle,done", param: "state", query: '"a=1&b=2"', zoom: "1,2", mark: '"1=.open"', steps: '"click .open"', hold: "1000", compare: "ref.png", wait: "400", stitch: "before.png", label: '"修改前"', columns: "2", frames: "8" };
@@ -410,19 +412,45 @@ if (flags.has("dry-run")) {
   process.exit(uncoveredCandidates.length ? 1 : 0);
 }
 if (execution.blocked) fail(`此组合会隐式重放每组步骤 ${execution.stepsPerGroup} 次，已在启动浏览器前停止；使用单目标/状态/尺寸/倍数的截图或单次 --record。仅确认只读或隔离假数据可重放后才加 --replay-safe`);
+const attemptKey = "OIL_SHOOT_TIMEOUT_ATTEMPT";
+const workerAttempt = process.env[attemptKey];
+const out = resolve(opt.out);
+const evidence = flags.has("evidence");
+let activeTarget = targets[0];
+const usedFiles = new Set();
+const autoSheet = targets.length > 1 && !flags.has("no-sheet") && (!flags.has("record") || flags.has("evidence"));
+if (autoSheet) usedFiles.add("sheet.png");
+const candidatePrefix = () => batchMode ? targetStem(activeTarget) : "";
+// 在监督进程用实际命名逻辑预留整批输出。内部超时重试可重建本次产物。
+if (workerAttempt === undefined && existsSync(out)) {
+  if (stitching) usedFiles.add("stitch.png");
+  else await runTargets(true);
+  usedFiles.add("report.json");
+  if (stitching || targets.length) {
+    usedFiles.add("browser-startup-failure-attempt-0.json");
+    usedFiles.add("browser-startup-failure-attempt-1.json");
+  }
+  const inputs = [refImage, ...stitchInputs.map(i => i.path)].filter(Boolean).map(path => statSync(path, { bigint: true }));
+  for (const file of usedFiles) {
+    const path = join(out, file), existing = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!existing) continue;
+    if (!existing.isFile()) fail(`输出路径与目录或链接冲突：${path}，请换用新 --out`);
+    if (inputs.some(input => input.dev === existing.dev && input.ino === existing.ino))
+      fail(`输出与输入图冲突：${path}，即使 --force 也不能覆盖输入，请换用新 --out`);
+    if (existing.nlink > 1n) fail(`输出有其他硬链接，拒绝覆盖：${path}，请换用新 --out`);
+    if (!flags.has("force")) fail(`产物已存在：${path}，请换用新 --out，确认替换后才用 --force`);
+  }
+}
 // Unsupported-only manifests are reported without starting a browser or a worker.
 if (!targets.length && uncoveredReports.length) {
-  const output = resolve(opt.out);
-  mkdirSync(output, { recursive: true });
-  writeFileSync(join(output, "report.json"), JSON.stringify(uncoveredReports, null, 2));
-  console.log(`输出目录：${output}`);
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, "report.json"), JSON.stringify(uncoveredReports, null, 2));
+  console.log(`输出目录：${out}`);
   for (const row of uncoveredReports) console.error(`shoot：${row.file} ${row.issues.join("；")}`);
   process.exit(1);
 }
 // A small supervisor preserves the complete invocation and gives every run fresh state.
 // The worker reports only transport/startup timeouts with 75; ordinary failures stay 1.
-const attemptKey = "OIL_SHOOT_TIMEOUT_ATTEMPT";
-const workerAttempt = process.env[attemptKey];
 if (workerAttempt === undefined) {
   let child;
   process.on("SIGINT", () => child?.kill("SIGINT"));
@@ -443,7 +471,6 @@ if (workerAttempt === undefined) {
   process.exit(code === 75 ? 1 : code);
 }
 if (typeof WebSocket !== "function") fail("需要 Node 22 或更新的版本。");
-const out = resolve(opt.out);
 mkdirSync(out, { recursive: true });
 if (uncoveredReports.length) {
   writeFileSync(join(out, "report.json"), JSON.stringify(uncoveredReports, null, 2));
@@ -1692,7 +1719,7 @@ function findElements(selector, includeHidden = false) {
 }
 const findSource = findElements.toString().replace("selector = compatibleSelector(selector);", "selector = (" + compatibleSelector.toString() + ")(selector);")
   .replace("const reason = hiddenReason;", "const reason = " + hiddenReason.toString() + ";");
-async function locate(selector, context, scroll = true, action = "click", params = {}) {
+async function locate(selector, context, scroll = true, action = "click", params = {}, point = null) {
   const result = await evaluate(String.raw`((selector) => {
     const find = ${findSource}, reason = ${hiddenReason.toString()};
     let found, usable;
@@ -1703,9 +1730,11 @@ async function locate(selector, context, scroll = true, action = "click", params
       if (${scroll} && (r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth)) {
         el.scrollIntoView({ block: "center", inline: "center" }); r = el.getBoundingClientRect();
       }
-      const x = Math.max(1, Math.min(innerWidth - 1, r.left + r.width / 2)), y = Math.max(1, Math.min(innerHeight - 1, r.top + r.height / 2));
+      const point = ${JSON.stringify(point)};
+      const x = point?.x ?? Math.max(1, Math.min(innerWidth - 1, r.left + r.width / 2));
+      const y = point?.y ?? Math.max(1, Math.min(innerHeight - 1, r.top + r.height / 2));
       const warnings = [];
-      if (${scroll && ["click", "dblclick", "hover"].includes(action)}) {
+      if (${scroll && ["click", "dblclick", "hover", "drag"].includes(action)}) {
         const identify = (element) => {
           const parts = [];
           for (let e = element; e; e = e.parentElement) {
@@ -1722,12 +1751,14 @@ async function locate(selector, context, scroll = true, action = "click", params
           return parts.join(" > ");
         };
         const top = document.elementFromPoint(x, y);
-        if (top && top !== el && !el.contains(top)) warnings.push("中心点被 " + identify(top) + " 挡住，动作仍照常执行");
-        const disabled = [];
-        if (el.hasAttribute("disabled") || el.matches(":disabled")) disabled.push("disabled");
-        if (el.getAttribute("aria-disabled")?.toLowerCase() === "true") disabled.push('aria-disabled="true"');
-        if (getComputedStyle(el).pointerEvents === "none") disabled.push("pointer-events: none");
-        if (disabled.length) warnings.push("目标处于禁用状态（" + disabled.join("、") + "），动作仍照常执行");
+        if (!top) warnings.push("中心点未命中目标");
+        else if (!el.contains(top)) warnings.push("中心点被 " + identify(top) + " 挡住");
+        if (getComputedStyle(el).pointerEvents === "none") warnings.push("目标处于禁用状态（pointer-events: none）");
+      }
+      if (${scroll || ["type", "fill", "select"].includes(action)}) {
+        if (el.hasAttribute("disabled") || el.matches(":disabled") || el.closest("button:disabled"))
+          warnings.push("目标处于禁用状态（disabled）");
+        if (el.closest('[aria-disabled="true" i]')) warnings.push('目标处于禁用状态（aria-disabled="true"）');
       }
       return { x, y, warnings };
     }
@@ -1786,8 +1817,13 @@ async function locate(selector, context, scroll = true, action = "click", params
   const scope = result.iframes || result.shadowRoots ? `；选择器只在主文档里找，页面里有 ${result.iframes} 个 iframe、${result.shadowRoots} 个开放的 shadow root` : "";
   if (result.missing) throw new Error(`${context}：找不到元素 ${source}；线索：${result.hints.join("；")}；例如 ${example}${scope}`);
   if (result.count) throw new Error(`${context}：匹配到 ${result.count} 个元素 ${source}，但都不可见，不能操作（${result.reasons.join("；")}）；先执行让它出现的那一步，或换成当前可见的元素；线索：${result.hints.join("；")}；例如 ${example}`);
+  if (result.warnings?.length && !flags.has("diagnose-actions")) {
+    const error = new Error(`${context}：${result.warnings.join("、")}，已停止后续动作，先读回已有结果`);
+    error.code = "UNSAFE_ACTION";
+    throw error;
+  }
   for (const warning of result.warnings || []) {
-    const message = `${context}：${warning}`;
+    const message = `${context}：${warning}，动作仍照常执行`;
     problems.push(message); console.log(`提示：${message}`);
   }
   return result;
@@ -1819,6 +1855,9 @@ async function runSteps(steps = [], observer = {}) {
         await mouse("mouseMoved", p.x, p.y);
         if (action === "hover") { await sleep(200); return; }
         await observer.before?.(step, i);
+        // 悬停或双击的第一击可能弹出浮层。按下前复核原落点，不追着移动后的控件点。
+        const checkPoint = () => locate(selector, context, true, action, params, { x: p.x, y: p.y });
+        if (!flags.has("diagnose-actions")) await checkPoint();
         await mouse("mousePressed", p.x, p.y, { clickCount: 1, buttons: 1 });
         if (action === "drag") {
           for (let n = 1; n <= 24; n++) { await mouse("mouseMoved", p.x + params.dx * n / 24, p.y + params.dy * n / 24, { buttons: 1 }); await sleep(16); }
@@ -1826,6 +1865,7 @@ async function runSteps(steps = [], observer = {}) {
         } else {
           await mouse("mouseReleased", p.x, p.y, { clickCount: 1 });
           if (action === "dblclick") {
+            if (!flags.has("diagnose-actions")) await checkPoint();
             await mouse("mousePressed", p.x, p.y, { clickCount: 2 }); await mouse("mouseReleased", p.x, p.y, { clickCount: 2 });
           }
         }
@@ -2368,7 +2408,7 @@ async function probeMotion(url, w, h, steps = []) {
 // ---------- 主流程 ----------
 const bases = [];
 for (const candidate of targets) bases.push(await resolveTarget(candidate.target));
-let base = bases[0], activeTarget = targets[0];
+let base = bases[0];
 const withState = (s) => {
   const u = new URL(base);
   for (const [key, value] of new URLSearchParams(opt.query || "")) u.searchParams.set(key, value);
@@ -2376,11 +2416,7 @@ const withState = (s) => {
   return u.toString();
 };
 const report = [...uncoveredReports], lines = uncoveredReports.map((r) => `${r.file}  ⚠ ${r.issues.join("；")}`);
-const usedFiles = new Set();
 const targetShots = [];
-const autoSheet = targets.length > 1 && !flags.has("no-sheet") && (!flags.has("record") || flags.has("evidence"));
-if (autoSheet) usedFiles.add("sheet.png");
-const candidatePrefix = () => batchMode ? targetStem(activeTarget) : "";
 function reserveFamily(preferred, files) {
   let name = preferred, n = 2;
   while (files(name).some((file) => usedFiles.has(file))) name = `${preferred ? preferred + "-" : ""}${n++}`;
@@ -2392,7 +2428,6 @@ saveFatalReport = (error) => {
   report.push({ file: "browser", failed: true, issues: [...problems, error.message] });
   writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 2));
 };
-const evidence = flags.has("evidence");
 // One completed item produces one stderr progress line; stdout keeps its existing summary.
 let completed = 0, progressTotal = 0;
 function progress(file, failed = false) {
@@ -2430,11 +2465,12 @@ async function item(file, metadata, work, extra = "") {
     lines.push(`${file}  ⚠ 失败：${error.message}`); process.exitCode = 1; failed = true;
     // Ordinary one-item failures retain their old stderr diagnostic; batches can finish the rest.
     console.error(`shoot：${error.message}`);
+    if (error.code === "UNSAFE_ACTION") throw error;
     if (noReplay) throw new Error(`${error.message}；${slowHint()}`);
   }
   progress(file, failed || report.slice(firstResult).some((r) => r.failed));
 }
-async function captureBatch(selectedStates, selectedZooms, selectedGroups, useMask, useSheet) {
+async function captureBatch(reserveOnly, selectedStates, selectedZooms, selectedGroups, useMask, useSheet) {
   for (const { w, h } of sizes) for (const zoom of selectedZooms) for (const group of selectedGroups) {
     const shots = [], masked = [];
     const suffix = [group.id, sizes.length > 1 ? `${w}x${h}` : "", zoom !== 1 ? `@${zoom}x` : ""].filter(Boolean).join("-");
@@ -2442,6 +2478,7 @@ async function captureBatch(selectedStates, selectedZooms, selectedGroups, useMa
       const state = states[stateIndex];
       const preferred = [candidatePrefix(), batchMode && state === null ? "" : stateIds[stateIndex], suffix].filter(Boolean).join("-");
       const name = reserveFamily(preferred, (stem) => [`${stem}.png`, ...(useMask ? [`${stem}-masked.png`] : []), ...(marks.length ? [`${stem}-marked.png`] : []), ...(refImage ? [`${stem}-compare.png`] : [])]);
+      if (reserveOnly) continue;
       const meta = { ...(batchMode ? { target: activeTarget.target, name: activeTarget.name || targetStem(activeTarget) } : {}), state, size: `${w}x${h}`, zoom, ...(group.id ? { group: group.id } : {}) };
       const thumb = flags.has("thumb");
       const settleBudget = thumb ? 300 : 2000;
@@ -2493,6 +2530,7 @@ async function captureBatch(selectedStates, selectedZooms, selectedGroups, useMa
       const sheetSuffixParts = [group.id, sizes.length > 1 ? `${w}x${h}` : "", selectedZooms.length > 1 && zoom !== 1 ? `@${zoom}x` : ""].filter(Boolean);
       const preferred = `${candidatePrefix() ? candidatePrefix() + "-" : ""}sheet${sheetSuffixParts.length ? "-" + sheetSuffixParts.join("-") : ""}`;
       const sheetName = reserveFamily(preferred, (stem) => [`${stem}.png`, ...(useMask ? [`${stem}-masked.png`] : [])]);
+      if (reserveOnly) continue;
       const meta = { size: `${w}x${h}`, zoom, ...(group.id ? { group: group.id } : {}) };
       if (shots.length > 1) await item(`${sheetName}.png`, meta, async () => {
         lines.push(basename(await sheet(shots, join(out, `${sheetName}.png`), w, h)));
@@ -2518,9 +2556,10 @@ async function motionBatch() {
     });
   }
 }
-async function recording(group, entry, zoom, multipleZooms = false) {
+async function recording(reserveOnly, group, entry, zoom, multipleZooms = false) {
   const preferred = [candidatePrefix(), group.id, multipleZooms && zoom !== 1 ? `@${zoom}x` : ""].filter(Boolean).join("-");
-  const name = reserveFamily(preferred, (stem) => [`record${stem ? "-" + stem : ""}.mp4`, ...["start", "mid", "end"].map((frame) => `motion${stem ? "-" + stem : ""}-${frame}.jpg`), ...(opt.frames !== undefined ? [`motion${stem ? "-" + stem : ""}-sequence.png`] : [])]);
+  const name = reserveFamily(preferred, (stem) => [`record${stem ? "-" + stem : ""}.mp4`, `record${stem ? "-" + stem : ""}-stream-end.jpg`, ...["start", "mid", "end"].map((frame) => `motion${stem ? "-" + stem : ""}-${frame}.jpg`), ...(opt.frames !== undefined ? [`motion${stem ? "-" + stem : ""}-sequence.png`] : [])]);
+  if (reserveOnly) return;
   const file = `motion${name ? "-" + name : ""}-end.jpg`;
   const meta = { state: states[0], size: `${sizes[0].w}x${sizes[0].h}`, zoom, ...(group.id ? { group: group.id } : {}) };
   await item(file, meta, async () => {
@@ -2531,6 +2570,32 @@ async function recording(group, entry, zoom, multipleZooms = false) {
     report.push({ file, ...meta, issues: result.issues, frames: result.frames, sampling: result.sampling, durationMs: result.durationMs, ...(result.sequence ? { sequence: result.sequence } : {}), ...(result.consistency ? { consistency: result.consistency } : {}), ...(result.warnings?.length ? { warnings: result.warnings } : {}), ...(result.failed ? { failed: true } : {}) });
     if (evidence && result.failed) { report.at(-1).issues.push(result.message); process.exitCode = 1; }
   }, ` --record${entry ? " --entry" : ""}`);
+}
+async function runTargets(reserveOnly) {
+  for (const [index, candidate] of targets.entries()) {
+    activeTarget = candidate;
+    if (!reserveOnly) base = bases[index];
+    if (evidence) {
+      const plain = [{ id: "", steps: [] }];
+      if (suppliedOptions.has("zoom")) {
+        await captureBatch(reserveOnly, states.map((_, i) => i), zooms, plain, states.length > 1 || flags.has("mask"), states.length > 1);
+      } else {
+        await captureBatch(reserveOnly, states.map((_, i) => i), [1], plain, states.length > 1 || flags.has("mask"), states.length > 1);
+        await captureBatch(reserveOnly, [0], [2], plain, flags.has("mask"), false);
+      }
+      if (!reserveOnly) await motionBatch();
+      // Avoid collisions with a user group named entry.
+      let entryId = "entry";
+      while (groups.some((g) => g.id === entryId)) entryId += "-appearance";
+      await recording(reserveOnly, { id: entryId, steps: [] }, true, 1);
+      for (const group of groups) await recording(reserveOnly, group, false, 1);
+    } else {
+      if (!reserveOnly && flags.has("motion")) await motionBatch();
+      if (flags.has("record")) {
+        for (const zoom of zooms) for (const group of groups.length ? groups : [{ id: "", steps: [] }]) await recording(reserveOnly, group, flags.has("entry"), zoom, zooms.length > 1);
+      } else await captureBatch(reserveOnly, states.map((_, i) => i), zooms, groups.length ? groups : [{ id: "", steps: [] }], flags.has("mask"), flags.has("sheet"));
+    }
+  }
 }
 const shotCount = (n, z, g, mask, sheet) => sizes.length * z * g * (n * (1 + Number(mask) + Number(marks.length > 0) + Number(!!refImage)) + (sheet && !flags.has("no-sheet") && n > 1 ? 1 + Number(mask) : 0));
 const batchMask = states.length > 1 || flags.has("mask");
@@ -2548,29 +2613,7 @@ try {
       lines.push(`拼图：${result.file}（${result.width}×${result.height}，${result.columns} 列）`);
     });
   } else {
-    for (const [index, candidate] of targets.entries()) {
-      base = bases[index]; activeTarget = candidate;
-      if (evidence) {
-        const plain = [{ id: "", steps: [] }];
-        if (suppliedOptions.has("zoom")) {
-          await captureBatch(states.map((_, i) => i), zooms, plain, states.length > 1 || flags.has("mask"), states.length > 1);
-        } else {
-          await captureBatch(states.map((_, i) => i), [1], plain, states.length > 1 || flags.has("mask"), states.length > 1);
-          await captureBatch([0], [2], plain, flags.has("mask"), false);
-        }
-        await motionBatch();
-        // Avoid collisions with a user group named entry.
-        let entryId = "entry";
-        while (groups.some((g) => g.id === entryId)) entryId += "-appearance";
-        await recording({ id: entryId, steps: [] }, true, 1);
-        for (const group of groups) await recording(group, false, 1);
-      } else {
-        if (flags.has("motion")) await motionBatch();
-        if (flags.has("record")) {
-          for (const zoom of zooms) for (const group of groups.length ? groups : [{ id: "", steps: [] }]) await recording(group, flags.has("entry"), zoom, zooms.length > 1);
-        } else await captureBatch(states.map((_, i) => i), zooms, groups.length ? groups : [{ id: "", steps: [] }], flags.has("mask"), flags.has("sheet"));
-      }
-    }
+    await runTargets(false);
     if (autoSheet) {
       if (targetShots.length > 1) await item("sheet.png", {}, async () => {
         const result = await composeImages(targetShots, join(out, "sheet.png"), targetShots.length);

@@ -553,7 +553,7 @@ if(scrollY<1)console.error('selector-did-not-scroll');return [];}})</script>''',
                              '<div id="zero" style="width:0;height:0"></div>', encoding='utf-8')
         for selector, diagnostic in [('.missing', '找不到元素'), ('#hidden', '不可见'), ('#zero', '尺寸为 0')]:
             with self.subTest(selector=selector):
-                result = self.run_failure(self.folder / 'bad-crop', '--selector', selector)
+                result = self.run_failure(Path(tempfile.mkdtemp(dir=self.folder, prefix='bad-crop-')), '--selector', selector)
                 self.assertIn('--selector', result.stderr)
                 self.assertIn(diagnostic, result.stderr)
         self.assert_no_browser_leftovers()
@@ -766,6 +766,39 @@ fetch('../shared.txt').then(r=>r.text()).then(t=>{{if(t!=='shared')console.error
                                 cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=90, encoding='utf-8')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(".nope", result.stderr)
+
+    def test_output_collision_stops_before_loading_or_writing(self):
+        url, readback = self.counted_backend()
+        for name, options in [('report.json', []), ('b-masked.png', ['--states', 'a,b', '--mask']),
+                              ('motion-end.jpg', ['--record'])]:
+            with self.subTest(name=name):
+                output = self.folder / ('keep-' + name)
+                output.mkdir()
+                (output / name).write_bytes(b'old evidence')
+                result = subprocess.run([NODE, str(SCRIPT), url, '--out', str(output), *options],
+                                        env=self.env, capture_output=True, text=True, timeout=20, encoding='utf-8')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('产物已存在', result.stderr)
+                self.assertEqual(list(output.iterdir()), [output / name])
+                self.assertEqual((output / name).read_bytes(), b'old evidence')
+        self.assertEqual(readback(), {'requests': 0, 'writes': 0, 'pageLoads': 0})
+
+    def test_compare_never_overwrites_reference_even_with_force(self):
+        output = self.folder / 'existing'
+        output.mkdir()
+        ref = output / 'page.png'
+        write_solid_png(ref, 12, 12, (3, 4, 5))
+        original = ref.read_bytes()
+        (output / 'report.json').write_bytes(b'old report')
+        alias = self.folder / 'other-name.png'
+        os.link(ref, alias)
+        for source, options in [(ref, []), (ref, ['--force']), (alias, ['--force'])]:
+            with self.subTest(source=source, options=options):
+                result = self.run_failure(output, '--compare', str(source), *options)
+                self.assertIn('输出与输入图冲突', result.stderr)
+                self.assertEqual(ref.read_bytes(), original)
+                self.assertEqual((output / 'report.json').read_bytes(), b'old report')
+                self.assertFalse((output / 'page-compare.png').exists())
 
     def test_force_overwrites_existing_output(self):
         output = self.folder / "shots"
@@ -1617,7 +1650,31 @@ document.querySelector('#verify').onclick=()=>{
         self.assertIn('fill 需要输入框、文本域或可编辑元素', result.stderr)
         self.assertIn('例如 fill #message "hello world"', result.stderr)
 
-    def test_click_doubleclick_and_hover_warn_about_blocker_and_still_execute(self):
+    def test_blocked_actions_stop_before_dispatch_or_later_groups(self):
+        url, readback = self.counted_backend()
+        self.page.write_text(f'''<!doctype html><link rel="icon" href="data:,"><style>
+button,#veil {{position:absolute;top:10px;width:100px;height:60px}} #target,#veil {{left:10px}}
+#off {{left:125px}} #next {{left:240px}} #veil {{z-index:1}}</style>
+<button id="target">Open</button><div id="veil">Blocked</div>
+<button id="off" aria-disabled="true"><span>Disabled</span></button><button id="next">Next</button>
+<script>document.onpointerdown=()=>navigator.sendBeacon('{url}/submit');
+if(location.search){{veil.hidden=true;document.querySelector('#target').onmouseenter=()=>veil.hidden=false}}</script>''', encoding='utf-8')
+        cases = [('click #target', '挡住', []), ('click #off span', '禁用', []),
+                 ('click #target', '挡住', ['--query', 'hover=1', '--replay-safe'])]
+        for i, (step, message, options) in enumerate(cases):
+            with self.subTest(step=step, options=options):
+                output = self.folder / f'blocked-{i}'
+                result = self.run_failure(output, *options, '--steps', step + '; click #next',
+                                          '--steps', 'later: click #next')
+                self.assertIn(message, result.stderr)
+                self.assertIn('停止后续动作', result.stderr)
+                report = json.loads((output / 'report.json').read_text(encoding='utf-8'))
+                self.assertEqual(len(report), 1)
+                self.assertTrue(report[0]['failed'])
+                self.assertFalse(list(output.glob('*.png')))
+        self.assertEqual(readback()['requests'], 0)
+
+    def test_diagnostic_click_doubleclick_and_hover_warn_about_blocker_and_still_execute(self):
         self.page.write_text('''<!doctype html><link rel="icon" href="data:,"><style>
 #target,.veil{position:absolute;left:20px;top:20px;width:120px;height:60px}.veil{z-index:2}
 #verify{position:absolute;left:200px;top:20px}</style>
@@ -1632,7 +1689,7 @@ document.querySelector('#verify').onclick=()=>{
 if(clicks!==3 || doubles!==1 || hovers!==1 || hits!==0)console.error('blocked-actions-not-executed');
 };</script>''', encoding='utf-8')
         output = self.folder / 'blocked'
-        result = self.shoot(output, '--steps', 'hover #target; click #target; dblclick #target; click #verify')
+        result = self.shoot(output, '--diagnose-actions', '--steps', 'hover #target; click #target; dblclick #target; click #verify')
         issues = json.loads((output / 'report.json').read_text(encoding='utf-8'))[0]['issues']
         self.assertEqual(len(issues), 3, issues)
         for i, action in enumerate(['hover', 'click', 'dblclick'], 1):
@@ -1653,7 +1710,7 @@ document.querySelector('#target').ondblclick=()=>{if(count!==3)console.error('de
         self.assertEqual(json.loads((output / 'report.json').read_text(encoding='utf-8'))[0]['issues'], [])
         self.assertNotIn('提示：第', result.stdout)
 
-    def test_disabled_reasons_are_warnings_and_do_not_stop_actions(self):
+    def test_diagnostic_disabled_reasons_are_warnings_and_do_not_stop_actions(self):
         self.page.write_text('''<!doctype html><link rel="icon" href="data:,"><style>button{width:100px;height:50px}</style>
 <button id="disabled" disabled>Disabled</button><button id="aria" aria-disabled="true">Aria</button>
 <button id="pointer" style="pointer-events:none">Pointer</button>
@@ -1661,7 +1718,7 @@ document.querySelector('#target').ondblclick=()=>{if(count!==3)console.error('de
 <script>let count=0;document.querySelector('#aria').onclick=()=>count++;
 document.querySelector('#verify').onclick=()=>{if(count!==1)console.error('aria-action-stopped')};</script>''', encoding='utf-8')
         output = self.folder / 'disabled'
-        result = self.shoot(output, '--size', 'desktop', '--steps', 'hover #disabled; click #aria; '
+        result = self.shoot(output, '--diagnose-actions', '--size', 'desktop', '--steps', 'hover #disabled; click #aria; '
                             'dblclick #pointer; click #inherited; click #verify')
         issues = json.loads((output / 'report.json').read_text(encoding='utf-8'))[0]['issues']
         for step, reason in [('hover #disabled', 'disabled'), ('click #aria', 'aria-disabled="true"'),
@@ -1676,7 +1733,7 @@ document.querySelector('#verify').onclick=()=>{if(count!==1)console.error('aria-
 #target,#overlay{position:absolute;top:20px;left:20px;width:100px;height:50px}#overlay{z-index:2}</style>
 <button id="target" aria-disabled="true">Target</button><div id="overlay">Overlay</div>''', encoding='utf-8')
         output = self.folder / 'warning-record'
-        result = self.shoot(output, "--replay-safe", '--motion', '--record', '--steps', 'click #target', '--hold', '0')
+        result = self.shoot(output, "--replay-safe", '--diagnose-actions', '--motion', '--record', '--steps', 'click #target', '--hold', '0')
         report = json.loads((output / 'report.json').read_text(encoding='utf-8'))
         self.assertEqual(len(report), 2)
         self.assertIn('motion', report[0])
@@ -1687,7 +1744,7 @@ document.querySelector('#verify').onclick=()=>{if(count!==1)console.error('aria-
         self.assertIn(f"发现 {sum(len(r['issues']) for r in report)} 个问题", result.stdout)
         # A later failure must not erase warnings already raised by the recording.
         failed = self.folder / 'warning-before-failure'
-        result = self.run_failure(failed, "--replay-safe", '--record', '--steps', 'click #target; click .missing', '--hold', '0')
+        result = self.run_failure(failed, "--replay-safe", '--diagnose-actions', '--record', '--steps', 'click #target; click .missing', '--hold', '0')
         entry = json.loads((failed / 'report.json').read_text(encoding='utf-8'))[0]
         self.assertTrue(entry['failed'])
         self.assertTrue(any('中心点被 div#overlay 挡住' in issue for issue in entry['issues']), entry)
@@ -1708,7 +1765,7 @@ document.querySelector('#closed').attachShadow({mode:'closed'}).innerHTML='<butt
         for args in [('--steps', 'click #framed'), ('--steps', 'click text=Shadowed'),
                      ('--steps', 'fill #shadowed hello'), ('--mark', '#shadowed')]:
             with self.subTest(args=args):
-                result = self.run_failure(self.folder / 'scope', *args)
+                result = self.run_failure(Path(tempfile.mkdtemp(dir=self.folder, prefix='scope-')), *args)
                 self.assertIn('找不到元素', result.stderr)
                 self.assertIn('选择器只在主文档里找，页面里有 2 个 iframe、2 个开放的 shadow root', result.stderr)
         self.page.write_text('<!doctype html><link rel="icon" href="data:,"><body></body>', encoding='utf-8')
@@ -1723,7 +1780,7 @@ document.querySelector('#closed').attachShadow({mode:'closed'}).innerHTML='<butt
         ]:
             with self.subTest(expected=expected):
                 self.page.write_text('<!doctype html><link rel="icon" href="data:,">' + markup, encoding='utf-8')
-                result = self.run_failure(self.folder / 'root-counts', '--steps', 'click .missing')
+                result = self.run_failure(Path(tempfile.mkdtemp(dir=self.folder, prefix='root-counts-')), '--steps', 'click .missing')
                 self.assertIn(expected, result.stderr)
 
     def test_actions_text_selectors_and_marks(self):
@@ -1776,7 +1833,7 @@ if(count!==13 || document.querySelector('input').value!=='replacement' || docume
                     self.shoot(self.folder / "contained", "--steps", raw)
                 continue
             with self.subTest(raw=raw):
-                result = self.run_failure(self.folder / "missing", "--steps", raw)
+                result = self.run_failure(Path(tempfile.mkdtemp(dir=self.folder, prefix='missing-')), "--steps", raw)
                 for text in expected:
                     self.assertIn(text, result.stderr)
         self.run_failure(self.folder / "mark-invalid", "--mark", "button:unknown")
@@ -1823,7 +1880,7 @@ click button:has-text(4):has-text(replies); click [data-label='literal :has-text
                                  (':is(button:has-text("Save"))', 'text="Save"'),
                                  ('button:has-text("Save") >> text=Draft', 'text="Save"')]:
             with self.subTest(selector=selector):
-                result = self.run_failure(self.folder / 'unsupported', '--steps', 'wait 0; hover ' + selector)
+                result = self.run_failure(Path(tempfile.mkdtemp(dir=self.folder, prefix='unsupported-')), '--steps', 'wait 0; hover ' + selector)
                 self.assertIn('第 2 步', result.stderr)
                 self.assertIn('收到 ' + selector, result.stderr)
                 self.assertIn('例如 hover ' + rewrite, result.stderr)
@@ -2122,7 +2179,7 @@ if(!keys.some(k=>k[0]==='A'&&k[1]) || !keys.some(k=>k[0]==='A'&&k[2]) || !keys.s
                 self.page.write_text(f'''<!doctype html><link rel="icon" href="data:,">
 <button data-view="activity">Activity</button><div id="container" style="{parent_style}">
 <button data-view="accounts" {attrs}>Accounts</button><button data-view="accounts" {attrs}>Accounts 2</button></div>''', encoding='utf-8')
-                result = self.run_failure(self.folder / 'hidden', '--size', 'desktop', '--steps', 'click [data-view="accounts"]')
+                result = self.run_failure(Path(tempfile.mkdtemp(dir=self.folder, prefix='hidden-')), '--size', 'desktop', '--steps', 'click [data-view="accounts"]')
                 self.assertIn('匹配到 2 个元素', result.stderr)
                 self.assertIn(reason, result.stderr)
                 self.assertNotIn('找不到元素', result.stderr)
